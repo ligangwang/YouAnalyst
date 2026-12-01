@@ -3,7 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { targetDateFromRunStatus } from "../../src/lib/predictions/service";
 import { pubsubFirestore } from "../helpers/pubsub-firestore";
-import { eodQueueInput, isScheduledUsMarketHoliday, queueEodMaintenance, processEodMaintenance, type EodRequest } from "../../src/lib/predictions/eod-pubsub";
+import { eodQueueInput, isScheduledUsMarketHoliday, queueEodMaintenance, processEodMaintenance, type EodRequest, type EodCompanyRunRequest } from "../../src/lib/predictions/eod-pubsub";
+import { processEodCompanyMessage } from "../../src/lib/predictions/eod-company-queue";
 import type { DailyEodMaintenanceInput, DailyEodMaintenanceResult } from "../../src/lib/predictions/eod-prices";
 const input = { market: "US" as const, runDate: "2026-01-02" };
 const result = (more = false, cursor = "b") => ({ runDate: input.runDate, hasMoreCandidatePredictions: more, nextPredictionId: cursor,
@@ -11,14 +12,14 @@ const result = (more = false, cursor = "b") => ({ runDate: input.runDate, hasMor
 async function fixture() {
   const f = pubsubFirestore();
   let message!: EodRequest;
-  await queueEodMaintenance(input, f.db, async value => { message = value; });
+  await queueEodMaintenance(input, f.db, async value => { assert.equal(value.version, 1); message = value; });
   return { ...f, message, ref: `eod_runs/_request_${message.batchId}` };
 }
 test("publication failures preserve the original request and confirmed retries reuse it", async () => {
   const f = pubsubFirestore();
   const sent: EodRequest[] = [];
-  await assert.rejects(queueEodMaintenance(input, f.db, async r => { sent.push(r); throw Error("ambiguous publish"); }));
-  await queueEodMaintenance(input, f.db, async r => { sent.push(r); });
+  await assert.rejects(queueEodMaintenance(input, f.db, async r => { assert.equal(r.version, 1); sent.push(r); throw Error("ambiguous publish"); }));
+  await queueEodMaintenance(input, f.db, async r => { assert.equal(r.version, 1); sent.push(r); });
   assert.deepEqual(sent[0], sent[1]);
   await queueEodMaintenance({ ...input, runDate: "2026-01-03" }, f.db, async () => {});
 });
@@ -44,26 +45,50 @@ test("scheduled U.S. full-day closures skip Firestore and publication", async ()
   }
 });
 
-test("US scheduled deliveries have distinct identities and deduplicate completed retries", async () => {
+test("US scheduled deliveries publish directly with distinct identities and reuse the saved protocol on retries", async () => {
   const f = pubsubFirestore();
-  const messages: EodRequest[] = [];
+  const messages: EodCompanyRunRequest[] = [];
   for (const scheduledBatch of ["1630", "2000"] as const) {
-    await queueEodMaintenance({ ...input, scheduledBatch }, f.db, async r => { messages.push(r); });
-    const run = async (value: DailyEodMaintenanceInput = {}) => {
-      assert.equal(value.scheduledBatch, scheduledBatch);
-      assert.equal(value.loadPrices, undefined);
-      assert.equal(value.markPredictions, undefined);
-      return result();
-    };
-    await processEodMaintenance(messages.at(-1), f.db, f.log, { run });
+    const enqueue = async () => queueEodMaintenance({ ...input, scheduledBatch }, f.db, async message => {
+      assert.equal(message.version, 2);
+      messages.push(message);
+    });
+    await enqueue();
+    const message = messages.at(-1)!;
+    const ref = `eod_runs/_request_${message.batchId}`;
+    assert.deepEqual(f.rows.get(ref)?.request, message);
+    assert.equal(message.input.scheduledBatch, scheduledBatch);
+    assert.equal(message.input.loadPrices, undefined);
+    assert.equal(message.input.markPredictions, undefined);
+    await enqueue();
+    assert.deepEqual(messages.pop(), message);
+    f.rows.get(ref)!.completed = true;
     await queueEodMaintenance({ ...input, scheduledBatch }, f.db, async r => {
-      assert.deepEqual(r, messages.at(-1));
-      assert.equal((await processEodMaintenance(r, f.db, f.log, { run })).duplicate, true);
+      assert.deepEqual(r, message);
+      const outcome = await processEodCompanyMessage(r, f.db, f.log, async () => assert.fail("Completed batch should not publish"));
+      assert.ok("duplicate" in outcome && outcome.duplicate);
     });
   }
   assert.notEqual(messages[0].batchId, messages[1].batchId);
   for (const extra of [{scheduledBatch: "1200"}, {scheduledBatch: "1630", market: "CN_A"}, {scheduledBatch: "1630", rollForward: true}])
     assert.throws(() => eodQueueInput({...input, ...extra} as DailyEodMaintenanceInput), /Invalid/);
+});
+test("a scheduled retry resumes a saved v1 request or its already-upgraded ledger", async () => {
+  const f = pubsubFirestore(), scheduled = { ...input, scheduledBatch: "1630" as const };
+  let current!: EodCompanyRunRequest;
+  await queueEodMaintenance(scheduled, f.db, async request => {
+    assert.equal(request.version, 2);
+    current = request;
+  });
+  const ledger = `eod_runs/_request_${current.batchId}`;
+  const dispatch = [...f.rows.keys()].find(key => key.startsWith("eod_runs/_dispatch_"))!;
+  const legacy: EodRequest = { ...current, type: "eod.maintenance.requested", version: 1 };
+  f.rows.get(ledger)!.request = legacy;
+  f.rows.get(dispatch)!.activeRequest = legacy;
+  await queueEodMaintenance(scheduled, f.db, async request => assert.deepEqual(request, legacy));
+  f.rows.get(ledger)!.request = current;
+  await queueEodMaintenance(scheduled, f.db, async request => assert.deepEqual(request, current));
+  assert.deepEqual(f.rows.get(dispatch)!.activeRequest, current);
 });
 test("worker checkpoints every page, deduplicates completed delivery, and does not reset completed scheduler requests", async () => {
   const f = await fixture(), calls: DailyEodMaintenanceInput[] = [];
@@ -118,7 +143,7 @@ test("failed checkpoint replays a page; expired delivery budgets and active leas
 });
 test("roll-forward snapshots ordered dates once and restarts the cursor per date", async () => {
   const f = pubsubFirestore(); let message!: EodRequest;
-  await queueEodMaintenance({ ...input, rollForward: true, rollForwardBatchSize: 2 }, f.db, async r => { message = r; });
+  await queueEodMaintenance({ ...input, rollForward: true, rollForwardBatchSize: 2 }, f.db, async r => { assert.equal(r.version, 1); message = r; });
   const dates: string[] = [];
   const output = await processEodMaintenance(message, f.db, f.log, { dates: async () => ["2026-01-02", "2026-01-05", "2026-01-06"],
     run: async i => { dates.push(i!.runDate!); assert.equal(i?.rollForward, false);assert.equal(i?.skipHistoryBackfill,true); assert.equal(i?.afterPredictionId, undefined); return result(); } });

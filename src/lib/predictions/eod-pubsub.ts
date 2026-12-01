@@ -12,6 +12,10 @@ import { readRollForwardDates, runDailyEodMaintenance, type DailyEodMaintenanceI
 
 type Input = Omit<DailyEodMaintenanceInput, "afterPredictionId" | "dryRun" | "skipHistoryBackfill"> & { market: "US" | "CN_A"; runDate: string };
 export type EodRequest = { version: 1; type: "eod.maintenance.requested"; batchId: string; requestedAt: string; input: Input };
+export type EodCompanyRunRequest = Omit<EodRequest, "version" | "type"> & {
+  version: 2; type: "eod.company-run.requested";
+};
+type DispatchRequest = EodRequest | EodCompanyRunRequest;
 type Ledger = { request: EodRequest; dates?: string[]; nextRunDate?: string | null; dateIndex?: number; cursor?: string | null; completed?: boolean; pages?: number };
 const stateRef = (db: Firestore, market: string) => db.collection("eod_runs").doc(`_queue_${market}`);
 const dispatchRef = (db: Firestore, input: Input) => db.collection("eod_runs").doc(`_dispatch_${digest(input)}`);
@@ -63,8 +67,16 @@ export function parseEodRequest(value: unknown): EodRequest {
   return { version: 1, type: v.type, batchId: v.batchId, requestedAt: v.requestedAt, input: eodQueueInput(v.input) };
 }
 
+export function parseEodDispatchRequest(value: unknown): DispatchRequest {
+  const request = value as Partial<EodCompanyRunRequest> | null;
+  if (request?.type !== "eod.company-run.requested") return parseEodRequest(value);
+  if (request.version !== 2) throw invalid();
+  const legacy = parseEodRequest({ ...request, version: 1, type: "eod.maintenance.requested" });
+  return { ...legacy, version: 2, type: "eod.company-run.requested" };
+}
+
 export async function queueEodMaintenance(value: DailyEodMaintenanceInput = {}, db?: Firestore,
-  publish: (request: EodRequest) => Promise<unknown> = request => publishJobMessage(process.env.EOD_REQUEST_TOPIC || "eod-maintenance-requests", request), now = Date.now()) {
+  publish: (request: DispatchRequest) => Promise<unknown> = request => publishJobMessage(process.env.EOD_REQUEST_TOPIC || "eod-maintenance-requests", request), now = Date.now()) {
   const input = eodQueueInput(value);
   if (isScheduledUsMarketHoliday(input)) {
     return { queued: false as const, skipped: "MARKET_CLOSED" as const, market: input.market, runDate: input.runDate };
@@ -72,19 +84,24 @@ export async function queueEodMaintenance(value: DailyEodMaintenanceInput = {}, 
   const firestore = db ?? getAdminFirestore();
   // Scheduler retries after an ambiguous HTTP response reuse the same daily request.
   const batchId = input.trigger === "admin" ? randomUUID() : digest(input);
-  const proposed = parseEodRequest({ version: 1, type: "eod.maintenance.requested", batchId, requestedAt: new Date(now).toISOString(), input });
+  // Schedule directly on the current protocol. A redelivered legacy upgrade
+  // can otherwise publish a second continuation for the same active run.
+  const requestedAt = new Date(now).toISOString();
+  const proposed = parseEodDispatchRequest(input.scheduledBatch
+    ? { version: 2, type: "eod.company-run.requested", batchId, requestedAt, input }
+    : { version: 1, type: "eod.maintenance.requested", batchId, requestedAt, input });
   const state = dispatchRef(firestore, input);
   const request = await firestore.runTransaction(async tx => {
     const data = (await tx.get(state)).data();
-    const existing = (await tx.get(ledgerRef(firestore, batchId))).data() as Ledger | undefined;
+    const existing = (await tx.get(ledgerRef(firestore, batchId))).data() as { request: DispatchRequest; completed?: boolean } | undefined;
     // Freeze the EOD cutoff atomically with acceptance, not when a delayed worker starts.
     const cutoff = firestore.collection("eod_runs").doc(`${input.market}_${input.runDate}`);
     const priorCutoff = (await tx.get(cutoff)).data();
     let request = existing?.request ?? proposed;
     if (data?.activeRequest) {
-      const active = parseEodRequest(data.activeRequest);
+      const active = parseEodDispatchRequest(data.activeRequest);
       if (digest(active.input) !== digest(input)) throw busy();
-      request = active;
+      request = existing?.request.batchId === active.batchId ? existing.request : active;
     } else if (!existing) tx.create(ledgerRef(firestore, batchId), { request });
     if (!existing?.completed) tx.set(state, { activeRequest: request }, { merge: true });
     if (!priorCutoff?.status) tx.set(cutoff, { market: input.market, runDate: input.runDate,

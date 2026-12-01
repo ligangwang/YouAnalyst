@@ -5,23 +5,19 @@ import {publishEodMessage} from './eod-publisher';
 import {digest} from '../fundamentals/pubsub';
 import {acquireMaintenanceLease,releaseMaintenanceLease} from '../maintenance-lease';
 import type {MaintenanceLog} from '../maintenance-log';
-import {isScheduledUsMarketHoliday,parseEodRequest,processEodMaintenance,type EodRequest} from './eod-pubsub';
+import {isScheduledUsMarketHoliday,parseEodDispatchRequest,processEodMaintenance,type EodCompanyRunRequest,type EodRequest} from './eod-pubsub';
 import {planEodCompanyWork,prepareEodCompanyPrices,finalizeEodCompanyScores,runDailyEodMaintenance,readRollForwardDates,type EodPrice} from './eod-prices';
 import {retireExpiredEodRun,retireScheduledHolidayDelivery} from './eod-recovery';
 import {processBulkEodRun,EOD_BULK_SIZE} from './eod-bulk-run';
 import {planBulkEodWork,persistDailyBulkEodPrices,finalizeBulkEodScores} from './eod-prices';
 import {parseEodBatchRequest,processEodBatchedRun,processEodCompanyBatch,type EodBatchRequest} from './eod-batch-queue';
 
-export type EodCompanyRunRequest=Omit<EodRequest,'version'|'type'>&{version:2;type:'eod.company-run.requested'};
+export type {EodCompanyRunRequest} from './eod-pubsub';
 export type EodMessage=EodRequest|EodCompanyRunRequest|CompanyWorkRequest|EodBatchRequest;
 export function parseEodMessage(value:unknown):EodMessage {
   if((value as {type?:string})?.type==='eod.company-batch.requested')return parseEodBatchRequest(value);
   if((value as {type?:string})?.type==='company.work.requested')return parseCompanyWorkRequest(value,'eod');
-  if((value as {type?:string})?.type==='eod.company-run.requested'){
-    if((value as {version?:number}).version!==2)throw Error('Invalid company EOD protocol');
-    return {...parseEodRequest({...value as EodCompanyRunRequest,version:1,type:'eod.maintenance.requested'}),version:2,type:'eod.company-run.requested'};
-  }
-  return parseEodRequest(value);
+  return parseEodDispatchRequest(value);
 }
 const parentRef=(db:Firestore,id:string)=>db.collection('eod_runs').doc(`_request_${id}`);
 export async function processEodCompanyMessage(value:EodMessage,db:Firestore,log:MaintenanceLog,
