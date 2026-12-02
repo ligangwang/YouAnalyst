@@ -1116,13 +1116,9 @@ export async function writeUserDailyScoreSnapshots(
   for (const userId of userIds) {
     log?.emit("INFO", "daily_score_started", { userDocument: `users/${userId}`, tradingDate });
     const userDailyRef = db.collection("user_daily_scores").doc(userDailyScoreDocId(userId, tradingDate));
-    const [userSnapshot, existingDailySnapshot, dailyMarkSnapshot, marksAsOfDateSnapshot, previousDailySnapshot] = await Promise.all([
+    const [userSnapshot, existingDailySnapshot, marksAsOfDateSnapshot, previousDailySnapshot] = await Promise.all([
       db.collection("users").doc(userId).get(),
       userDailyRef.get(),
-      db.collection("prediction_daily_marks")
-        .where("userId", "==", userId)
-        .where("date", "==", tradingDate)
-        .get(),
       db.collection("prediction_daily_marks")
         .where("userId", "==", userId)
         .where("date", "<=", tradingDate)
@@ -1147,13 +1143,12 @@ export async function writeUserDailyScoreSnapshots(
     const previousTotalXP = previousDailySnapshot.empty
       ? null
       : finiteNumberOrNull(previousDailySnapshot.docs[0].get("totalXP"));
-    const dailyMarks = dailyMarkSnapshot.docs
-      .map(markSummaryFromDoc)
-      .filter((mark): mark is NonNullable<ReturnType<typeof markSummaryFromDoc>> => mark !== null);
+    const dailyMarks: NonNullable<ReturnType<typeof markSummaryFromDoc>>[] = [];
     const latestMarksByPredictionId = new Map<string, NonNullable<ReturnType<typeof markSummaryFromDoc>>>();
     for (const doc of marksAsOfDateSnapshot.docs) {
       const mark = markSummaryFromDoc(doc);
       if (mark) {
+        if (doc.get("date") === tradingDate) dailyMarks.push(mark);
         latestMarksByPredictionId.set(mark.predictionId, mark);
       }
     }
