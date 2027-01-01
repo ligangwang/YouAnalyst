@@ -23,6 +23,24 @@ test('predecessor discovery projects routing and image identity instead of full 
  assert.equal(calls[1].at(-1),'--format=json(metadata.name,metadata.creationTimestamp,status.imageDigest)');
  assert.equal(calls[2].at(-1),'--format=json(metadata.name,metadata.creationTimestamp,status.imageDigest)');
 });
+test('a missing retained image can be omitted only when the serving build already copied it',()=>{
+ const input=fixture(),missing=Object.assign(Error('missing manifest'),{stderr:'Image not found.'});
+ const command=(source:string,pushedDigest:string,registryError=missing)=>(args:string[])=>{
+  if(args[0]==='artifacts')throw registryError;
+  if(args[0]==='builds')return JSON.stringify([{
+   results:{images:[{digest:pushedDigest}]},
+   substitutions:{_DOCKERFILE:'Dockerfile.release',_PREVIOUS_WEB_IMAGE:source},
+  }]);
+  return input.command(args);
+ };
+ const servingDigest=digest('a').split('@')[1];
+ assert.deepEqual(previousWebImages({...input,command:command(digest('b'),servingDigest)}),
+  {previous:digest('a'),retained:'empty-assets'});
+ assert.throws(()=>previousWebImages({...input,command:command(digest('c'),servingDigest)}),/missing manifest/);
+ assert.throws(()=>previousWebImages({...input,command:command(digest('b'),digest('d').split('@')[1])}),/missing manifest/);
+ const denied=Object.assign(Error('permission denied'),{stderr:'Permission denied.'});
+ assert.throws(()=>previousWebImages({...input,command:command(digest('b'),servingDigest,denied)}),/permission denied/);
+});
 test('both image paths preserve predecessor assets before overlaying the new release',()=>{
  for(const file of ['Dockerfile','Dockerfile.release']){
   const docker=readFileSync(file,'utf8');

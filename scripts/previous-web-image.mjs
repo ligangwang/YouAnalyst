@@ -24,7 +24,29 @@ export function previousWebImages({service,project,region,command=args=>execFile
  const revisions=JSON.parse(command(['run','revisions','list','--service',service,...scope,revisionFields]));
  const older=revisions.filter(row=>retained.has(row.metadata.name)&&row.metadata.creationTimestamp<revision.metadata.creationTimestamp)
   .sort((a,b)=>b.metadata.creationTimestamp.localeCompare(a.metadata.creationTimestamp))[0];
- return {previous:digest(revision),retained:older?digest(older):'empty-assets'};
+ const previous=digest(revision);
+ if(!older)return {previous,retained:'empty-assets'};
+ const retainedImage=digest(older);
+ try{
+  command(['artifacts','docker','images','describe',retainedImage,'--project',project,'--format=value(image_summary.digest)']);
+ }catch(error){
+  if(!/Image not found\./i.test(String(error.stderr??'')))throw error;
+  // A serving image that already copied this predecessor carries its assets
+  // forward even if Artifact Registry has since removed the predecessor image.
+  const previousDigest=previous.split('@')[1];
+  const builds=JSON.parse(command(['builds','list','--project',project,
+   `--filter=results.images.digest=${previousDigest} AND status=SUCCESS`,'--limit=5',
+   '--format=json(results.images,substitutions._DOCKERFILE,substitutions._PREVIOUS_WEB_IMAGE,substitutions._RETAINED_WEB_IMAGE,substitutions._BOOTSTRAP_WEB_IMAGE)']));
+  const inherited=builds.some(build=>{
+   const inputs=build.substitutions;
+   return build.results?.images?.some(image=>image.digest===previousDigest)
+    && ['Dockerfile','Dockerfile.release'].includes(inputs?._DOCKERFILE)
+    && [inputs._PREVIOUS_WEB_IMAGE,inputs._RETAINED_WEB_IMAGE,inputs._BOOTSTRAP_WEB_IMAGE].includes(retainedImage);
+  });
+  if(!inherited)throw error;
+  return {previous,retained:'empty-assets'};
+ }
+ return {previous,retained:retainedImage};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const images=previousWebImages({project:process.argv[2],region:process.argv[3],service:process.argv[4]});
