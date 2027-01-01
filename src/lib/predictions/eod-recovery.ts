@@ -24,7 +24,7 @@ export async function retireScheduledHolidayDelivery(db:Firestore,request:EodCom
     if(saved.get('completed')===true)return true;
     // Older per-company or paged runs can own receipts and use their existing recovery path.
     if((saved.get('companyIds')&&saved.get('batchVersion')!==2)||saved.get('dates'))return false;
-    const [pipeline,queued,legacy]=await tx.getAll(state,dispatch,runs.doc('_queue_US'));
+    const [pipeline,queued,legacy]=await tx.getAll(state,dispatch,runs.doc(`_queue_${request.input.market}`));
     const ownsPipeline=pipeline.get('activeRequest')?.batchId===request.batchId;
     if(Number(saved.get('leaseExpiresAtMs'))>now||Number(legacy.get('leaseExpiresAtMs'))>now
       ||(ownsPipeline&&Number(pipeline.get('leaseExpiresAtMs'))>now))throw Error('Holiday EOD delivery is still active');

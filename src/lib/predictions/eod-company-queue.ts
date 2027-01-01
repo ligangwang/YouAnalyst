@@ -5,7 +5,7 @@ import {publishEodMessage} from './eod-publisher';
 import {digest} from '../fundamentals/pubsub';
 import {acquireMaintenanceLease,releaseMaintenanceLease} from '../maintenance-lease';
 import type {MaintenanceLog} from '../maintenance-log';
-import {isScheduledUsMarketHoliday,parseEodDispatchRequest,processEodMaintenance,type EodCompanyRunRequest,type EodRequest} from './eod-pubsub';
+import {isScheduledMarketHoliday,parseEodDispatchRequest,processEodMaintenance,type EodCompanyRunRequest,type EodRequest} from './eod-pubsub';
 import {planEodCompanyWork,prepareEodCompanyPrices,finalizeEodCompanyScores,runDailyEodMaintenance,readRollForwardDates,type EodPrice} from './eod-prices';
 import {retireExpiredEodRun,retireScheduledHolidayDelivery} from './eod-recovery';
 import {processBulkEodRun,EOD_BULK_SIZE} from './eod-bulk-run';
@@ -68,7 +68,7 @@ export async function processEodCompanyMessage(value:EodMessage,db:Firestore,log
       db,parent:parentRef(db,message.parentBatchId),state,collection:'eod_runs',owner:log.runId,publish,work:work(message),
     });
   }
-  if(isScheduledUsMarketHoliday(message.input) && await retireScheduledHolidayDelivery(db,message)){
+  if(isScheduledMarketHoliday(message.input) && await retireScheduledHolidayDelivery(db,message)){
     log.emit('INFO','market_closed',{batchId:message.batchId,market:message.input.market,runDate:message.input.runDate});
     return {batchId:message.batchId,skipped:'MARKET_CLOSED' as const};
   }

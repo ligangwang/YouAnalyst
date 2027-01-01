@@ -3,9 +3,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { targetDateFromRunStatus } from "../../src/lib/predictions/service";
 import { pubsubFirestore } from "../helpers/pubsub-firestore";
-import { eodQueueInput, isScheduledUsMarketHoliday, queueEodMaintenance, processEodMaintenance, type EodRequest, type EodCompanyRunRequest } from "../../src/lib/predictions/eod-pubsub";
+import { eodQueueInput, isScheduledMarketHoliday, queueEodMaintenance, processEodMaintenance, type EodRequest, type EodCompanyRunRequest } from "../../src/lib/predictions/eod-pubsub";
 import { processEodCompanyMessage } from "../../src/lib/predictions/eod-company-queue";
 import type { DailyEodMaintenanceInput, DailyEodMaintenanceResult } from "../../src/lib/predictions/eod-prices";
+
+test("A-share holiday skips scheduler admission before reading or publishing", async () => {
+  const fixture = pubsubFirestore();
+  const input = { market: "CN_A" as const, runDate: "2027-01-01", limit: 500 };
+  const actual = await queueEodMaintenance(input, fixture.db, async () => assert.fail("Holiday work must not publish"));
+  assert.deepEqual(actual, { queued: false, skipped: "MARKET_CLOSED", market: "CN_A", runDate: input.runDate });
+  assert.deepEqual(fixture.reads, []);
+  assert.deepEqual(fixture.writes, []);
+  assert.equal(isScheduledMarketHoliday({ ...input, trigger: "admin" }), false);
+  assert.equal(isScheduledMarketHoliday({ ...input, rollForward: true }), false);
+  assert.equal(isScheduledMarketHoliday({ ...input, runDate: "2027-01-04" }), false);
+  assert.equal(isScheduledMarketHoliday({ ...input, runDate: "2027-02-12" }), true);
+});
 const input = { market: "US" as const, runDate: "2026-01-02" };
 const result = (more = false, cursor = "b") => ({ runDate: input.runDate, hasMoreCandidatePredictions: more, nextPredictionId: cursor,
   priceLoad: { failed: 0 }, marking: { missingPrice: 0 }, dailySnapshots: { skippedUsers: 0 } }) as DailyEodMaintenanceResult;
@@ -35,7 +48,7 @@ test("scheduled U.S. full-day closures skip Firestore and publication", async ()
   }
   assert.deepEqual(f.reads, []);
   assert.deepEqual(f.writes, []);
-  assert.equal(isScheduledUsMarketHoliday({ ...eodQueueInput(closed), scheduledBatch: "2000", runDate: "2026-11-27" }), false);
+  assert.equal(isScheduledMarketHoliday({ ...eodQueueInput(closed), scheduledBatch: "2000", runDate: "2026-11-27" }), false);
   for (const request of [
     { ...closed, trigger: "admin" as const },
     { ...closed, market: "CN_A" as const },
