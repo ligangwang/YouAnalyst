@@ -33,10 +33,22 @@ const US_MARKET_CLOSURES = new Set([
   "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25",
 ]);
 
-export function isScheduledUsMarketHoliday(input: Input): boolean {
-  return input.market === "US" && input.scheduledBatch !== undefined
-    && !input.tickers?.length && !input.recompute && input.loadPrices !== false
-    && US_MARKET_CLOSURES.has(input.runDate);
+// Weekday full-day closures published by the Shanghai and Shenzhen exchanges.
+// https://english.sse.com.cn/news/newsrelease/c/c_20261231_10842936.shtml
+// https://www.szse.cn/www/English/services/trading/calendar/
+const CN_A_MARKET_CLOSURES = new Set([
+  "2027-01-01", "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10",
+  "2027-02-11", "2027-02-12", "2027-04-05", "2027-05-03", "2027-05-04",
+  "2027-05-05", "2027-06-09", "2027-09-15", "2027-10-01", "2027-10-04",
+  "2027-10-05", "2027-10-06", "2027-10-07",
+]);
+
+export function isScheduledMarketHoliday(input: Input): boolean {
+  if (input.tickers?.length || input.recompute || input.loadPrices === false || input.rollForward || input.trigger) return false;
+  // The existing China scheduler sends a daily request without a U.S. batch slot.
+  return input.market === "CN_A"
+    ? CN_A_MARKET_CLOSURES.has(input.runDate)
+    : input.scheduledBatch !== undefined && US_MARKET_CLOSURES.has(input.runDate);
 }
 
 export function eodQueueInput(value: DailyEodMaintenanceInput): Input {
@@ -78,7 +90,7 @@ export function parseEodDispatchRequest(value: unknown): DispatchRequest {
 export async function queueEodMaintenance(value: DailyEodMaintenanceInput = {}, db?: Firestore,
   publish: (request: DispatchRequest) => Promise<unknown> = request => publishJobMessage(process.env.EOD_REQUEST_TOPIC || "eod-maintenance-requests", request), now = Date.now()) {
   const input = eodQueueInput(value);
-  if (isScheduledUsMarketHoliday(input)) {
+  if (isScheduledMarketHoliday(input)) {
     return { queued: false as const, skipped: "MARKET_CLOSED" as const, market: input.market, runDate: input.runDate };
   }
   const firestore = db ?? getAdminFirestore();

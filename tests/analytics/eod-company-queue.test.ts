@@ -40,6 +40,27 @@ test('holiday bulk retries retire only their own expired state and keep previous
   assert.equal((f.rows.get(pipeline)?.activeRequest as {batchId:string}).batchId,'another-run');
 });
 
+test('A-share holiday retry honors its market lease and retires the existing batch', async () => {
+  const fixture = pubsubFirestore();
+  const message = {
+    version: 2 as const,
+    type: 'eod.company-run.requested' as const,
+    batchId: 'china-holiday',
+    requestedAt: '2027-01-01T13:00:00Z',
+    input: {market: 'CN_A' as const, runDate: '2027-01-01', limit: 50, rollForwardBatchSize: 5},
+  };
+  const parent = 'eod_runs/_request_china-holiday';
+  fixture.rows.set(parent, {request: message, batchVersion: 2, dispatchCursor: 0});
+  fixture.rows.set('eod_runs/_queue_CN_A', {leaseExpiresAtMs: Date.now() + 60_000});
+  const deliver = () => processEodCompanyMessage(message, fixture.db, fixture.log, async () => assert.fail('Holiday work must not publish'));
+  await assert.rejects(deliver(), /still active/);
+  assert.deepEqual(fixture.writes, []);
+  fixture.rows.get('eod_runs/_queue_CN_A')!.leaseExpiresAtMs = 0;
+  fixture.rows.set('eod_runs/_queue_US', {leaseExpiresAtMs: Date.now() + 60_000});
+  assert.deepEqual(await deliver(), {batchId: message.batchId, skipped: 'MARKET_CLOSED'});
+  assert.equal(fixture.rows.get(parent)?.status, 'SKIPPED');
+});
+
 test('historical replay orders dates and finishes each company barrier before advancing',async()=>{
   const f=pubsubFirestore();
   Object.assign(f.db,{getAll:(...refs:FirebaseFirestore.DocumentReference[])=>Promise.all(refs.map(ref=>ref.get()))});
